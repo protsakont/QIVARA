@@ -49,7 +49,7 @@ curl http://localhost:11434/api/tags
 ## Installation
 
 ```bash
-git clone <repo-url> && cd QUVARA
+git clone <repo-url> && cd QIVARA
 
 # Create virtual environment (recommended)
 python -m venv venv
