@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+trading_bot.db
+trading_bot.log
+*.egg-info/
+dist/
+build/
+.venv/
+venv/

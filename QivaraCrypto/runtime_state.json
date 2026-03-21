@@ -1,0 +1,14 @@
+{
+  "total_resolved": 0,
+  "last_adjustment_at_trade": 0,
+  "next_adjustment_at_trade": 200,
+  "signal_accuracy": {},
+  "adjustment_history": [],
+  "active_reverts": [],
+  "phantom_summary": {
+    "total": 0,
+    "resolved": 0,
+    "would_have_won": 0,
+    "would_have_pnl": 0.0
+  }
+}
