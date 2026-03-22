@@ -1,9 +1,9 @@
-"""Main Loop Orchestrator — Trading Bot v2.
+"""Main Loop Orchestrator — Trading Bot v2 (Claude Edition).
 
-Runs every 2 minutes:
+Runs every 5 minutes (Phase 1):
 1. Scan markets
 2. Collect data
-3. Run decision engine (gate → signal → LLM → consensus)
+3. Run decision engine (gate -> signal -> Claude LLM -> consensus)
 4. Execute or phantom-track
 5. Resolve trades
 6. Run analytics/adjustment when triggered
@@ -22,10 +22,16 @@ import aiohttp
 from config import (
     LOOP_INTERVAL_SECONDS,
     HEALTH_CHECK_INTERVAL,
+    ANTHROPIC_API_KEY,
+    CLAUDE_DEFAULT_MODEL,
+    CLAUDE_DAILY_COST_LIMIT,
+    CLAUDE_THINKING_BUDGET,
+    CLAUDE_ENABLE_CACHING,
     load_params,
     save_runtime_state,
     load_runtime_state,
 )
+from claude_client import ClaudeClient, ClaudeConfig
 from db_init import init_db, get_connection
 from market_scanner import MarketScanner
 from data_collector import DataCollector
@@ -66,6 +72,21 @@ signal.signal(signal.SIGINT, _handle_signal)
 signal.signal(signal.SIGTERM, _handle_signal)
 
 
+def _create_claude_client() -> ClaudeClient:
+    """Create and configure the Claude API client."""
+    if not ANTHROPIC_API_KEY:
+        logger.error("ANTHROPIC_API_KEY not set — Claude API will not work")
+
+    config = ClaudeConfig(
+        api_key=ANTHROPIC_API_KEY,
+        default_model=CLAUDE_DEFAULT_MODEL,
+        thinking_budget=CLAUDE_THINKING_BUDGET,
+        enable_caching=CLAUDE_ENABLE_CACHING,
+        daily_cost_limit=CLAUDE_DAILY_COST_LIMIT,
+    )
+    return ClaudeClient(config)
+
+
 async def process_market(
     market,
     snapshot,
@@ -89,7 +110,7 @@ async def process_market(
     )
 
     if not gate_result.passed:
-        logger.info(f"Gate blocked: {gate_result.gate_name} — {market.question[:50]}")
+        logger.info(f"Gate blocked: {gate_result.gate_name} -- {market.question[:50]}")
         # Record phantom for gate blocks (we know the direction from signals at least)
         signal_score = compute_signal_score(snapshot, params)
         direction = "YES" if signal_score.direction == "UP" else "NO"
@@ -121,7 +142,7 @@ async def process_market(
         hour_et=hour_et,
     )
 
-    # Step 3C: LLM Analyst
+    # Step 3C: LLM Analyst (Claude API)
     llm_result = await llm_analyst.analyze(
         snapshot=snapshot,
         market_question=market.question,
@@ -135,7 +156,7 @@ async def process_market(
         logger.warning(f"LLM analysis failed for {market.question[:50]}")
         return
 
-    # Step 3E: Consensus Gate
+    # Step 3E: Consensus Gate (handles fallback mode internally)
     decision = check_consensus(
         signal_score=signal_score,
         llm_analysis=llm_result,
@@ -144,7 +165,7 @@ async def process_market(
     )
 
     if not decision.should_trade:
-        logger.info(f"Consensus skip: {decision.skip_reason} — {market.question[:50]}")
+        logger.info(f"Consensus skip: {decision.skip_reason} -- {market.question[:50]}")
         # Calculate would-be bet for phantom tracking
         would_bet = calculate_bet_size(
             edge=max(decision.edge, 0.01),
@@ -183,8 +204,17 @@ async def process_market(
         params=params,
     )
 
+    # Apply fallback bet modifier
+    if decision.bet_modifier < 1.0:
+        bet_size = bet_size._replace(
+            bet_usd=bet_size.bet_usd * decision.bet_modifier
+        ) if hasattr(bet_size, '_replace') else bet_size
+        # If bet_size is a dataclass, modify directly
+        if hasattr(bet_size, 'bet_usd') and not hasattr(bet_size, '_replace'):
+            bet_size.bet_usd *= decision.bet_modifier
+
     if bet_size.bet_usd <= 0:
-        logger.info(f"Bet size zero: {bet_size.reason} — {market.question[:50]}")
+        logger.info(f"Bet size zero: {bet_size.reason} -- {market.question[:50]}")
         return
 
     # Step 4B: Execute Trade
@@ -207,10 +237,10 @@ async def process_market(
     )
 
     if not order_result.success:
-        logger.error(f"Order failed: {order_result.error} — {market.question[:50]}")
+        logger.error(f"Order failed: {order_result.error} -- {market.question[:50]}")
         return
 
-    # Save trade to DB
+    # Save trade to DB (with Claude metadata)
     trade_id = executor.save_trade(
         order_result=order_result,
         market_id=market.condition_id,
@@ -237,6 +267,9 @@ async def process_market(
     )
 
     if trade_id:
+        # Save Claude-specific metadata
+        _save_claude_metadata(trade_id, llm_result, decision)
+
         await notifier.notify_trade({
             "question": market.question,
             "side": decision.direction,
@@ -244,14 +277,61 @@ async def process_market(
             "edge": decision.edge,
             "quant_score": decision.quant_score,
             "regime": snapshot.regime,
+            "source": decision.source,
+            "claude_model": llm_result.model,
+            "claude_cost": llm_result.cost_usd,
         })
         logger.info(
             f"TRADE EXECUTED: {decision.direction} ${bet_size.bet_usd:.2f} "
-            f"on {market.question[:50]} (trade_id={trade_id})"
+            f"on {market.question[:50]} (trade_id={trade_id}, source={decision.source})"
         )
 
 
-async def run_cycle(session: aiohttp.ClientSession, cycle_count: int):
+def _save_claude_metadata(trade_id: int, llm_result, decision):
+    """Save Claude-specific tracking data to DB."""
+    try:
+        conn = get_connection()
+        # Update trades table with Claude columns (if they exist)
+        conn.execute(
+            "UPDATE trades SET claude_model=?, claude_cost_usd=?, claude_latency_ms=?, "
+            "claude_cached=?, decision_source=? WHERE id=?",
+            (
+                llm_result.model or llm_result.source,
+                llm_result.cost_usd,
+                llm_result.latency_ms,
+                1 if llm_result.cached else 0,
+                decision.source,
+                trade_id,
+            ),
+        )
+
+        # Save to claude_quality table
+        conn.execute(
+            "INSERT INTO claude_quality (trade_id, model, thinking_tokens, "
+            "json_parse_success, probability_in_range, reasoning_length, was_escalated) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                trade_id,
+                llm_result.model or llm_result.source,
+                len(llm_result.thinking) if llm_result.thinking else 0,
+                1,  # if we got here, parse succeeded
+                1 if 0.0 <= llm_result.probability_up <= 1.0 else 0,
+                len(llm_result.reasoning),
+                1 if "sonnet" in (llm_result.model or "") else 0,
+            ),
+        )
+
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.warning(f"Failed to save Claude metadata: {e}")
+
+
+async def run_cycle(
+    session: aiohttp.ClientSession,
+    cycle_count: int,
+    claude_client: ClaudeClient,
+):
     """Run one complete trading cycle."""
     logger.info(f"=== Cycle {cycle_count} starting ===")
     start_time = time.time()
@@ -259,11 +339,11 @@ async def run_cycle(session: aiohttp.ClientSession, cycle_count: int):
     params = load_params()
     scanner = MarketScanner(session)
     collector = DataCollector(session)
-    llm_analyst = LLMAnalyst(session)
+    llm_analyst = LLMAnalyst(claude_client)
     executor_inst = Executor()
     trade_resolver = TradeResolver(session)
     phantom_tracker = PhantomTracker(session)
-    notifier = Notifier(session)
+    notifier = Notifier(session, claude_client=claude_client)
 
     # Step 5: Resolve existing trades first
     resolved = await trade_resolver.resolve_trades()
@@ -320,7 +400,8 @@ async def run_cycle(session: aiohttp.ClientSession, cycle_count: int):
 
     logger.info(
         f"BTC: ${snapshot.btc_price:,.2f} | Regime: {snapshot.regime} "
-        f"({snapshot.regime_strength:.2f}) | Markets: {len(markets)}"
+        f"({snapshot.regime_strength:.2f}) | Markets: {len(markets)} | "
+        f"Claude: {'available' if claude_client.is_available else 'FALLBACK'}"
     )
 
     # Step 3-4: Process each market
@@ -345,13 +426,24 @@ async def run_cycle(session: aiohttp.ClientSession, cycle_count: int):
     # Cleanup stale orders
     executor_inst.cleanup_stale_orders()
 
+    # Log Claude stats
+    stats = claude_client.get_stats()
+    logger.info(
+        f"Claude stats: {stats['daily_requests']} req today, "
+        f"${stats['daily_cost_usd']:.3f} cost, "
+        f"cache hit: {stats['cache_hit_rate']:.0%}"
+    )
+
     elapsed = time.time() - start_time
     logger.info(f"=== Cycle {cycle_count} complete in {elapsed:.1f}s ===")
 
 
-async def health_check(session: aiohttp.ClientSession):
+async def health_check(
+    session: aiohttp.ClientSession,
+    claude_client: ClaudeClient,
+):
     """Periodic health check with notification."""
-    notifier = Notifier(session)
+    notifier = Notifier(session, claude_client=claude_client)
     conn = get_connection()
     try:
         active = conn.execute("SELECT COUNT(*) as cnt FROM trades WHERE resolved = 0").fetchone()
@@ -363,11 +455,16 @@ async def health_check(session: aiohttp.ClientSession):
             (today,),
         ).fetchone()
 
+        claude_stats = claude_client.get_stats()
+
         await notifier.notify_health({
             "active_bets": active["cnt"],
             "today_trades": daily["trades"],
             "today_pnl": daily["pnl"],
             "balance": 100.0,  # TODO: fetch from Polymarket
+            "claude_daily_cost": claude_stats["daily_cost_usd"],
+            "claude_daily_requests": claude_stats["daily_requests"],
+            "claude_circuit_open": claude_stats["circuit_open"],
         })
     except Exception as e:
         logger.error(f"Health check error: {e}")
@@ -377,28 +474,48 @@ async def health_check(session: aiohttp.ClientSession):
 
 async def main():
     """Main entry point."""
-    logger.info("Trading Bot v2 starting...")
+    logger.info("Trading Bot v2 (Claude Edition) starting...")
 
     # Initialize database
     init_db()
 
+    # Initialize Claude client
+    claude_client = _create_claude_client()
+    logger.info(f"Claude client initialized: model={CLAUDE_DEFAULT_MODEL}, "
+                f"cost_limit=${CLAUDE_DAILY_COST_LIMIT}/day")
+
     cycle_count = 0
     last_health_check = 0
+    last_cost_report = 0
+    last_daily_reset_date = ""
 
     async with aiohttp.ClientSession() as session:
         while not _shutdown:
             cycle_count += 1
             now = time.time()
 
+            # Daily cost reset at midnight UTC
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            if today != last_daily_reset_date:
+                claude_client.reset_daily_cost()
+                last_daily_reset_date = today
+                logger.info(f"New day: {today} — daily cost counters reset")
+
             try:
-                await run_cycle(session, cycle_count)
+                await run_cycle(session, cycle_count, claude_client)
             except Exception as e:
                 logger.error(f"Cycle error: {e}", exc_info=True)
 
             # Health check
             if now - last_health_check > HEALTH_CHECK_INTERVAL:
-                await health_check(session)
+                await health_check(session, claude_client)
                 last_health_check = now
+
+            # Claude cost report every 6 hours
+            if now - last_cost_report > 21600:
+                notifier = Notifier(session, claude_client=claude_client)
+                await notifier.notify_claude_cost_report()
+                last_cost_report = now
 
             # Wait for next cycle
             if not _shutdown:
@@ -408,6 +525,9 @@ async def main():
                         break
                     await asyncio.sleep(1)
 
+    # Final cost summary
+    stats = claude_client.get_stats()
+    logger.info(f"Session total: {stats['total_requests']} requests, ${stats['total_cost_usd']:.4f}")
     logger.info("Trading Bot v2 shutdown complete.")
 
 
@@ -440,9 +560,9 @@ def print_dashboard():
         wr = wins / resolved * 100 if resolved > 0 else 0
         roi = real["pnl"] / real["total_bet"] * 100 if real["total_bet"] > 0 else 0
 
-        print("\n" + "=" * 50)
-        print("TRADING BOT v2 DASHBOARD")
-        print("=" * 50)
+        print("\n" + "=" * 55)
+        print("TRADING BOT v2 DASHBOARD (Claude Edition)")
+        print("=" * 55)
         print(f"\nREAL TRADES")
         print(f"  Total: {real['total']} | Resolved: {resolved} | Active: {real['active'] or 0}")
         print(f"  WR: {wr:.1f}% | P&L: ${real['pnl']:+.2f} | ROI: {roi:.1f}%")
@@ -463,16 +583,30 @@ def print_dashboard():
             acc = stats.get("accuracy", 0)
             n = stats.get("n", 0)
             if n > 0:
-                sig = "✅" if stats.get("significant") else "➖"
+                sig = "[sig]" if stats.get("significant") else "[ - ]"
                 print(f"  {name:12s}: {acc:.0%} (n={n}) {sig}")
             else:
                 print(f"  {name:12s}: no data")
+
+        # Claude API costs
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        try:
+            cost_row = conn.execute(
+                "SELECT SUM(requests) as reqs, SUM(cost_usd) as cost "
+                "FROM api_costs WHERE date = ?",
+                (today,),
+            ).fetchone()
+            if cost_row and cost_row["reqs"]:
+                print(f"\nCLAUDE API (today)")
+                print(f"  Requests: {cost_row['reqs']} | Cost: ${cost_row['cost']:.3f}")
+        except Exception:
+            pass  # Table may not exist yet
 
         # Next adjustment
         state = load_runtime_state()
         remaining = state.get("next_adjustment_at_trade", 200) - resolved
         print(f"\nNEXT ADJUSTMENT: at trade #{state.get('next_adjustment_at_trade', 200)} ({max(0, remaining)} to go)")
-        print("=" * 50 + "\n")
+        print("=" * 55 + "\n")
 
     finally:
         conn.close()

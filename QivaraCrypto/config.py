@@ -1,4 +1,4 @@
-"""Configuration loader and constants for Trading Bot v2."""
+"""Configuration loader and constants for Trading Bot v2 — Claude Edition."""
 
 import os
 import json
@@ -27,11 +27,17 @@ BINANCE_SECRET = os.getenv("BINANCE_SECRET", "")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:32b")
+# === Claude API (replaces Ollama) ===
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+CLAUDE_DEFAULT_MODEL = os.getenv("CLAUDE_DEFAULT_MODEL", "claude-haiku-4-5-20251001")
+CLAUDE_ESCALATION_MODEL = os.getenv("CLAUDE_ESCALATION_MODEL", "claude-sonnet-4-6")
+CLAUDE_ANALYTICS_MODEL = os.getenv("CLAUDE_ANALYTICS_MODEL", "claude-opus-4-6")
+CLAUDE_DAILY_COST_LIMIT = float(os.getenv("CLAUDE_DAILY_COST_LIMIT", "5.00"))
+CLAUDE_THINKING_BUDGET = int(os.getenv("CLAUDE_THINKING_BUDGET", "2048"))
+CLAUDE_ENABLE_CACHING = os.getenv("CLAUDE_ENABLE_CACHING", "true").lower() == "true"
 
 # === Loop Timing ===
-LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "120"))
+LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "300"))  # 5min default (Phase 1)
 HEALTH_CHECK_INTERVAL = int(os.getenv("HEALTH_CHECK_INTERVAL", "600"))
 
 # === Signal Names ===
@@ -71,7 +77,7 @@ def save_runtime_state(state: dict):
 
 def _default_params() -> dict:
     return {
-        "version": 2,
+        "version": 3,
         "updated_at": "",
         "updated_by": "initial",
         "signal_weights": {
@@ -108,6 +114,30 @@ def _default_params() -> dict:
             "max_param_change_pct": 0.20,
             "revert_watch_trades": 100,
             "revert_wr_drop_threshold": 0.05,
+        },
+        "claude": {
+            "model_routing": {
+                "default": "haiku",
+                "escalation_threshold": {
+                    "quant_score_min": 0.30,
+                    "edge_min": 0.05,
+                },
+                "escalation_model": "sonnet",
+                "thinking_budget": {
+                    "light": 1024,
+                    "deep": 4096,
+                },
+            },
+            "cost_tracking": {
+                "daily_limit_usd": 5.00,
+                "monthly_budget_usd": 100.00,
+                "alert_at_pct": 80,
+            },
+            "fallback": {
+                "quant_only_min_score": 0.25,
+                "quant_only_min_edge": 0.05,
+                "quant_only_bet_modifier": 0.5,
+            },
         },
     }
 

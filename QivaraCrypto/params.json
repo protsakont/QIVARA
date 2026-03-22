@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "updated_at": "",
   "updated_by": "initial",
   "signal_weights": {
@@ -43,5 +43,29 @@
     "max_param_change_pct": 0.20,
     "revert_watch_trades": 100,
     "revert_wr_drop_threshold": 0.05
+  },
+  "claude": {
+    "model_routing": {
+      "default": "haiku",
+      "escalation_threshold": {
+        "quant_score_min": 0.30,
+        "edge_min": 0.05
+      },
+      "escalation_model": "sonnet",
+      "thinking_budget": {
+        "light": 1024,
+        "deep": 4096
+      }
+    },
+    "cost_tracking": {
+      "daily_limit_usd": 5.00,
+      "monthly_budget_usd": 100.00,
+      "alert_at_pct": 80
+    },
+    "fallback": {
+      "quant_only_min_score": 0.25,
+      "quant_only_min_edge": 0.05,
+      "quant_only_bet_modifier": 0.5
+    }
   }
 }
