@@ -1,4 +1,4 @@
-"""Notifier — Telegram alerts for trading events."""
+"""Notifier — Telegram alerts for trading events (Claude Edition)."""
 
 import logging
 from typing import Optional
@@ -13,8 +13,13 @@ logger = logging.getLogger(__name__)
 class Notifier:
     """Sends notifications via Telegram."""
 
-    def __init__(self, session: Optional[aiohttp.ClientSession] = None):
+    def __init__(
+        self,
+        session: Optional[aiohttp.ClientSession] = None,
+        claude_client=None,
+    ):
         self.session = session
+        self.claude_client = claude_client
         self.enabled = bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)
         if not self.enabled:
             logger.warning("Telegram notifications disabled (missing token or chat_id)")
@@ -46,22 +51,29 @@ class Notifier:
 
     async def notify_trade(self, trade_info: dict):
         """Notify about a new trade execution."""
+        source = trade_info.get("source", "consensus")
+        source_tag = " [FALLBACK]" if "fallback" in source else ""
+        model = trade_info.get("claude_model", "")
+        model_tag = f" ({model})" if model else ""
+
         text = (
-            f"🎯 <b>New Trade</b>\n"
+            f"<b>New Trade{source_tag}</b>\n"
             f"Market: {trade_info.get('question', '')[:60]}\n"
             f"Side: {trade_info.get('side', '')}\n"
             f"Bet: ${trade_info.get('bet_usd', 0):.2f}\n"
             f"Edge: {trade_info.get('edge', 0):.1%}\n"
             f"Quant: {trade_info.get('quant_score', 0):+.3f}\n"
-            f"Regime: {trade_info.get('regime', '')}"
+            f"Regime: {trade_info.get('regime', '')}\n"
+            f"AI: Claude{model_tag} (${trade_info.get('claude_cost', 0):.4f})"
         )
         await self._send(text)
 
     async def notify_resolve(self, trade_info: dict):
         """Notify about a resolved trade."""
-        emoji = "✅" if trade_info.get("outcome") == "WIN" else "❌"
+        outcome = trade_info.get("outcome", "")
+        emoji = "WIN" if outcome == "WIN" else "LOSS"
         text = (
-            f"{emoji} <b>Trade Resolved: {trade_info.get('outcome', '')}</b>\n"
+            f"<b>Trade Resolved: {emoji}</b>\n"
             f"P&L: ${trade_info.get('pnl', 0):+.2f}\n"
             f"Market: {trade_info.get('question', '')[:60]}"
         )
@@ -70,7 +82,7 @@ class Notifier:
     async def notify_skip(self, reason: str, market_question: str):
         """Notify about a skipped trade (light notification)."""
         text = (
-            f"⏭️ Skip: {reason}\n"
+            f"Skip: {reason}\n"
             f"Market: {market_question[:60]}"
         )
         await self._send(text)
@@ -78,7 +90,7 @@ class Notifier:
     async def notify_circuit_breaker(self, daily_pnl: float, limit: float):
         """Notify when circuit breaker is triggered."""
         text = (
-            f"🛑 <b>Circuit Breaker Triggered</b>\n"
+            f"<b>Circuit Breaker Triggered</b>\n"
             f"Daily P&L: ${daily_pnl:.2f}\n"
             f"Limit: -${limit:.2f}\n"
             f"Trading paused for today."
@@ -88,7 +100,7 @@ class Notifier:
     async def notify_phantom_report(self, summary: dict, gate_analysis: list):
         """Periodic phantom trade report."""
         lines = [
-            f"📈 <b>Phantom Report</b>",
+            f"<b>Phantom Report</b>",
             f"Total tracked: {summary.get('total', 0)}",
             f"Resolved: {summary.get('resolved', 0)}",
         ]
@@ -110,12 +122,12 @@ class Notifier:
 
     async def notify_analytics_report(self, signal_accuracy: dict, adjustments: dict):
         """Analytics cycle report."""
-        lines = [f"🔬 <b>Analytics Report</b>"]
+        lines = [f"<b>Analytics Report</b>"]
 
         for name, stats in signal_accuracy.items():
             if stats.get("status") != "analyzed":
                 continue
-            sig = "✅" if stats.get("significant") else "➖"
+            sig = "[sig]" if stats.get("significant") else "[ - ]"
             lines.append(
                 f"  {name}: {stats['accuracy']:.0%} "
                 f"(n={stats['n']}, p={stats.get('p_value', 1):.2f}) {sig}"
@@ -131,7 +143,7 @@ class Notifier:
     async def notify_revert(self, revert_info: dict):
         """Alert about a reverted adjustment."""
         text = (
-            f"⏪ <b>Adjustment Reverted</b>\n"
+            f"<b>Adjustment Reverted</b>\n"
             f"Type: {revert_info.get('type', '')}\n"
             f"Reason: {revert_info.get('reason', '')}"
         )
@@ -139,11 +151,62 @@ class Notifier:
 
     async def notify_health(self, status: dict):
         """Health check notification."""
+        claude_info = ""
+        if status.get("claude_daily_cost") is not None:
+            circuit = " [CIRCUIT OPEN]" if status.get("claude_circuit_open") else ""
+            claude_info = (
+                f"\nClaude: ${status['claude_daily_cost']:.3f} today, "
+                f"{status.get('claude_daily_requests', 0)} req{circuit}"
+            )
+
         text = (
-            f"💓 <b>Bot Health</b>\n"
+            f"<b>Bot Health</b>\n"
             f"Active bets: {status.get('active_bets', 0)}\n"
             f"Today trades: {status.get('today_trades', 0)}\n"
             f"Today P&L: ${status.get('today_pnl', 0):+.2f}\n"
             f"Balance: ${status.get('balance', 0):.2f}"
+            f"{claude_info}"
+        )
+        await self._send(text)
+
+    async def notify_claude_cost_report(self):
+        """Claude API cost report (called every 6 hours)."""
+        if not self.claude_client:
+            return
+
+        stats = self.claude_client.get_stats()
+        model_lines = []
+        for model, count in stats.get("model_requests", {}).items():
+            model_lines.append(f"  {model}: {count}")
+
+        text = (
+            f"<b>Claude API Cost Report</b>\n"
+            f"Today: ${stats['daily_cost_usd']:.3f} / ${stats['daily_cost_limit_usd']:.2f} limit\n"
+            f"Requests: {stats['daily_requests']}\n"
+            f"Cache hit rate: {stats['cache_hit_rate']:.0%}\n"
+            f"Circuit: {'OPEN' if stats['circuit_open'] else 'OK'}\n"
+            f"Session total: ${stats['total_cost_usd']:.4f}"
+        )
+        if model_lines:
+            text += "\n" + "\n".join(model_lines)
+
+        await self._send(text)
+
+    async def notify_claude_fallback(self, error: str):
+        """Alert when Claude API switches to fallback mode."""
+        text = (
+            f"<b>Claude API Fallback Active</b>\n"
+            f"Error: {error}\n"
+            f"Trades will use quant-only mode (half bet size)\n"
+            f"Will retry automatically"
+        )
+        await self._send(text)
+
+    async def notify_claude_restored(self, downtime_seconds: float):
+        """Alert when Claude API is restored after fallback."""
+        text = (
+            f"<b>Claude API Restored</b>\n"
+            f"Normal mode resumed\n"
+            f"Downtime: {downtime_seconds:.0f}s"
         )
         await self._send(text)

@@ -1,9 +1,11 @@
-"""Analytics Engine — Rule-based signal scoring + statistical tests.
+"""Analytics Engine — Rule-based signal scoring + statistical tests (Claude Edition).
 
 Replaces: research_loop.py, learner.py, calibrator.py, ml_classifier.py
 Trigger: Every 200 resolved trades
+New: Opus Batch API for deep analytics reports (every 200 trades).
 """
 
+import json
 import logging
 import math
 from collections import defaultdict
@@ -12,7 +14,7 @@ from typing import Optional
 from scipy import stats as scipy_stats
 from statsmodels.stats.proportion import proportion_confint
 
-from config import SIGNAL_NAMES, load_params
+from config import SIGNAL_NAMES, load_params, ANTHROPIC_API_KEY, CLAUDE_ANALYTICS_MODEL
 from db_init import get_connection
 
 logger = logging.getLogger(__name__)
@@ -27,7 +29,7 @@ def analyze_signal_accuracy(min_sample: int = 200) -> dict:
     No AI opinion involved — purely directional matching.
 
     Returns:
-        Dict of signal_name → accuracy stats.
+        Dict of signal_name -> accuracy stats.
     """
     conn = get_connection()
     try:
@@ -243,7 +245,7 @@ def compare_phantom_vs_actual(min_gate_samples: int = 30) -> dict:
                 "count": r["cnt"],
                 "win_rate": gate_wr * 100,
                 "pnl": r["pnl"],
-                # If phantom WR > actual WR → gate is blocking profitable trades
+                # If phantom WR > actual WR -> gate is blocking profitable trades
                 "verdict": "costly" if gate_wr > actual_wr else "helpful",
                 "wr_vs_actual": (gate_wr - actual_wr) * 100,
             }
@@ -315,8 +317,6 @@ def _simulate_weights(trades: list[dict], weights: dict) -> dict:
     For each trade, compute weighted score from signals, check if
     direction matches actual outcome.
     """
-    import json
-
     correct = 0
     total = 0
 
@@ -333,8 +333,6 @@ def _simulate_weights(trades: list[dict], weights: dict) -> dict:
         )
 
         predicted_direction = "UP" if score > 0 else "DOWN"
-        actual_direction = "UP" if trade["outcome"] == "WIN" and trade["side"] == "YES" else "DOWN"
-        # More precise: if outcome matches side, the market direction confirmed the bet
         if trade["side"] == "YES":
             actual_direction = "UP" if trade["outcome"] == "WIN" else "DOWN"
         else:
@@ -351,6 +349,146 @@ def _simulate_weights(trades: list[dict], weights: dict) -> dict:
     }
 
 
+# === 6E: Claude API Cost Analysis ===
+
+def analyze_api_costs(days: int = 7) -> dict:
+    """Analyze Claude API costs over the past N days."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT date, model, SUM(requests) as reqs, SUM(cost_usd) as cost, "
+            "SUM(input_tokens) as input_tok, SUM(output_tokens) as output_tok, "
+            "SUM(cache_read_tokens) as cache_read, SUM(errors) as errs, "
+            "SUM(fallback_count) as fallbacks "
+            "FROM api_costs "
+            "GROUP BY date, model "
+            "ORDER BY date DESC "
+            "LIMIT ?",
+            (days * 5,),  # max 5 models per day
+        ).fetchall()
+
+        daily = defaultdict(lambda: {"requests": 0, "cost": 0, "errors": 0, "models": {}})
+        for r in rows:
+            d = daily[r["date"]]
+            d["requests"] += r["reqs"]
+            d["cost"] += r["cost"]
+            d["errors"] += r["errs"]
+            d["models"][r["model"]] = {
+                "requests": r["reqs"],
+                "cost": r["cost"],
+                "cache_read_tokens": r["cache_read"],
+            }
+
+        return {
+            "daily": dict(daily),
+            "total_cost": sum(d["cost"] for d in daily.values()),
+            "total_requests": sum(d["requests"] for d in daily.values()),
+            "avg_daily_cost": sum(d["cost"] for d in daily.values()) / max(len(daily), 1),
+        }
+    except Exception as e:
+        logger.warning(f"API cost analysis error: {e}")
+        return {"daily": {}, "total_cost": 0, "total_requests": 0, "avg_daily_cost": 0}
+    finally:
+        conn.close()
+
+
+# === 6F: Deep Analytics via Opus Batch (every 200 trades) ===
+
+def generate_opus_report_prompt() -> Optional[str]:
+    """Generate a comprehensive analytics prompt for Opus Batch API.
+
+    Called every 200 trades. Sends full analytics data to Opus for
+    deep analysis and recommendations. Uses Batch API for 50% discount.
+
+    Returns prompt string or None if insufficient data.
+    """
+    report = generate_analytics_report()
+
+    if report["signal_accuracy"].get("momentum", {}).get("status") == "insufficient_data":
+        return None
+
+    # Build comprehensive prompt with all analytics data
+    prompt = f"""Analyze this trading bot performance data and provide recommendations.
+
+SIGNAL ACCURACY:
+{json.dumps(report['signal_accuracy'], indent=2, default=str)}
+
+CALIBRATION:
+{json.dumps(report['calibration'], indent=2, default=str)}
+
+PHANTOM vs ACTUAL:
+{json.dumps(report['phantom_comparison'], indent=2, default=str)}
+
+API COSTS:
+{json.dumps(report.get('api_costs', {}), indent=2, default=str)}
+
+Provide your analysis as JSON:
+{{
+  "overall_assessment": "<2-3 sentences>",
+  "signal_recommendations": [
+    {{"signal": "<name>", "action": "increase|decrease|keep", "reason": "<why>"}}
+  ],
+  "gate_recommendations": [
+    {{"gate": "<name>", "action": "tighten|loosen|keep", "reason": "<why>"}}
+  ],
+  "cost_optimization": "<suggestions for reducing API costs>",
+  "risk_warnings": ["<any concerns>"]
+}}"""
+
+    return prompt
+
+
+def submit_opus_batch_report(claude_client) -> Optional[str]:
+    """Submit analytics report to Opus via Batch API.
+
+    Returns batch_id for tracking, or None if skipped.
+    """
+    prompt = generate_opus_report_prompt()
+    if prompt is None:
+        logger.info("Opus report skipped: insufficient data")
+        return None
+
+    if not ANTHROPIC_API_KEY:
+        logger.warning("Opus report skipped: no API key")
+        return None
+
+    try:
+        import anthropic
+        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+        # Use Batch API for 50% discount on Opus
+        batch = client.messages.batches.create(
+            requests=[
+                {
+                    "custom_id": "analytics-report",
+                    "params": {
+                        "model": CLAUDE_ANALYTICS_MODEL,
+                        "max_tokens": 2048,
+                        "system": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "You are a quantitative trading analyst. "
+                                    "Analyze the bot's performance data and provide "
+                                    "actionable recommendations. Be specific and data-driven. "
+                                    "Do NOT suggest changes without statistical evidence."
+                                ),
+                            }
+                        ],
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                }
+            ]
+        )
+
+        logger.info(f"Opus batch report submitted: {batch.id}")
+        return batch.id
+
+    except Exception as e:
+        logger.error(f"Opus batch submission failed: {e}")
+        return None
+
+
 # === Comprehensive Report ===
 
 def generate_analytics_report() -> dict:
@@ -359,4 +497,5 @@ def generate_analytics_report() -> dict:
         "signal_accuracy": analyze_signal_accuracy(),
         "calibration": analyze_calibration(),
         "phantom_comparison": compare_phantom_vs_actual(),
+        "api_costs": analyze_api_costs(),
     }
